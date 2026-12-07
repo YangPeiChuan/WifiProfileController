@@ -1,11 +1,14 @@
 package com.wifiprofilecontroller.app
 
 import com.wifiprofilecontroller.app.core.ProfileController
+import com.wifiprofilecontroller.app.util.NetworkFingerprintHelper
 import com.wifiprofilecontroller.app.util.PhoneNormalizer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.Inet6Address
+import java.net.InetAddress
 
 class PhoneAndTimeLogicTest {
 
@@ -47,5 +50,41 @@ class PhoneAndTimeLogicTest {
         assertTrue(ProfileController.isInTimeWindow(2 * 60, saverStart, saverEnd))
         assertTrue(ProfileController.isInTimeWindow(6 * 60 + 59, saverStart, saverEnd))
         assertFalse(ProfileController.isInTimeWindow(7 * 60, saverStart, saverEnd))
+    }
+
+    @Test
+    fun ipv4SubnetAndIpv6FingerprintHelpersAreConsistent() {
+        val ipBytes = InetAddress.getByName("192.168.1.137").address
+        assertEquals("192.168.1.0/24", NetworkFingerprintHelper.computeIpv4SubnetCidr(ipBytes, 24))
+
+        val corpBytes = InetAddress.getByName("10.24.88.19").address
+        assertEquals("10.24.0.0/16", NetworkFingerprintHelper.computeIpv4SubnetCidr(corpBytes, 16))
+
+        // IPv6 Link-Local gateway canonicalization across different interface scope IDs
+        val rawV6 = InetAddress.getByName("FE80::1234:56FF:FE78:9ABC").address
+        val scoped1 = Inet6Address.getByAddress(null, rawV6, 25)
+        val scoped2 = Inet6Address.getByAddress(null, rawV6, 41)
+        assertEquals(
+            NetworkFingerprintHelper.canonicalizeIpv6(scoped1),
+            NetworkFingerprintHelper.canonicalizeIpv6(scoped2)
+        )
+
+        // IPv4 Pre-Filter blocks non-home subnets without touching GPS
+        assertTrue(
+            NetworkFingerprintHelper.passesIpv4PreFilter(
+                currentIpv4Gateway = "192.168.1.1",
+                currentIpv4Subnet = "192.168.1.0/24",
+                targetIpv4Gateway = "192.168.1.1",
+                targetIpv4Subnet = "192.168.1.0/24"
+            )
+        )
+        assertFalse(
+            NetworkFingerprintHelper.passesIpv4PreFilter(
+                currentIpv4Gateway = "10.0.0.1",
+                currentIpv4Subnet = "10.0.0.0/24",
+                targetIpv4Gateway = "192.168.1.1",
+                targetIpv4Subnet = "192.168.1.0/24"
+            )
+        )
     }
 }

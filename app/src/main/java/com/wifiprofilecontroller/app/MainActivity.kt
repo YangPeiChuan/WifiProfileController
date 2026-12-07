@@ -10,7 +10,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.location.LocationManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
@@ -29,10 +28,14 @@ import androidx.core.view.updatePadding
 import com.google.android.material.button.MaterialButton
 import com.wifiprofilecontroller.app.core.AlarmScheduler
 import com.wifiprofilecontroller.app.core.ProfileController
+import com.wifiprofilecontroller.app.core.TargetWifiMatcher
 import com.wifiprofilecontroller.app.core.VipCallStateMonitor
+import com.wifiprofilecontroller.app.core.WifiMatchSource
 import com.wifiprofilecontroller.app.data.PrefsManager
 import com.wifiprofilecontroller.app.databinding.ActivityMainBinding
 import com.wifiprofilecontroller.app.service.WifiMonitorService
+import com.wifiprofilecontroller.app.util.LocationPeekHelper
+import com.wifiprofilecontroller.app.util.NetworkFingerprintHelper
 import com.wifiprofilecontroller.app.util.PhoneNormalizer
 import com.wifiprofilecontroller.app.util.SsidHelper
 import com.wifiprofilecontroller.app.util.UiStateNotifier
@@ -45,6 +48,7 @@ class MainActivity : AppCompatActivity() {
     private val uiRefreshListener: () -> Unit = {
         runOnUiThread {
             if (!isFinishing && !isDestroyed) {
+                refreshFingerprintUi()
                 refreshStatusAndLogs()
             }
         }
@@ -97,7 +101,6 @@ class MainActivity : AppCompatActivity() {
         initFormValues()
         bindActions()
 
-        // 啟動時確保排程與背景服務（若已授權）就緒
         AlarmScheduler.scheduleAll(this)
         WifiMonitorService.startIfPermitted(this)
         VipCallStateMonitor.ensureRegistered(this)
@@ -110,6 +113,7 @@ class MainActivity : AppCompatActivity() {
         VipCallStateMonitor.ensureRegistered(this)
         AlarmScheduler.scheduleAll(this)
         refreshPermissionsUi()
+        refreshFingerprintUi()
         refreshStatusAndLogs()
     }
 
@@ -136,8 +140,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun initFormValues() {
         binding.etTargetSsid.setText(prefs.targetSsid)
+        binding.switchAllowTempLocationPeek.isChecked = prefs.allowTempLocationPeek
         binding.switchVibrateOnDisconnect.isChecked = prefs.vibrateOnDisconnect
         updateDisconnectPolicyDesc(prefs.vibrateOnDisconnect)
+        refreshFingerprintUi()
 
         val vol = prefs.minRingVolumePercent
         binding.sliderRingVolume.value = ((vol / 5) * 5).coerceIn(10, 100).toFloat()
@@ -150,7 +156,6 @@ class MainActivity : AppCompatActivity() {
     private fun bindActions() {
         // 立即重新評估狀態
         binding.btnEvaluateNow.setOnClickListener {
-            saveTargetSsidFromInput(silent = true)
             AlarmScheduler.scheduleAll(this)
             WifiMonitorService.startIfPermitted(this)
             VipCallStateMonitor.ensureRegistered(this)
@@ -160,6 +165,7 @@ class MainActivity : AppCompatActivity() {
                 manualTrigger = true
             )
             refreshPermissionsUi()
+            refreshFingerprintUi()
             refreshStatusAndLogs()
             Toast.makeText(this, "已完成狀態評估與排程同步", Toast.LENGTH_SHORT).show()
         }
@@ -229,40 +235,34 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "已複製 ADB 授權指令", Toast.LENGTH_SHORT).show()
         }
 
-        // 2. Wi-Fi SSID 設定
+        // 2. 一鍵抓取並綁定目前連線 Wi-Fi（含免開 GPS IPv6 指紋 + IPv4 網段 + 自動瞬開讀取 SSID）
         binding.btnFetchCurrentWifi.setOnClickListener {
-            if (!hasFineLocation()) {
-                Toast.makeText(this, "Android 讀取 Wi-Fi SSID 需先授予精確定位權限", Toast.LENGTH_LONG).show()
-                requestFineLocationLauncher.launch(
-                    arrayOf(
-                        Manifest.permission.ACCESS_FINE_LOCATION,
-                        Manifest.permission.ACCESS_COARSE_LOCATION
-                    )
-                )
-                return@setOnClickListener
-            }
-            if (!isSystemLocationEnabled()) {
-                Toast.makeText(this, "請開啟手機系統「定位服務 (Location)」，否則 Android 會隱藏 SSID", Toast.LENGTH_LONG).show()
-                startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
-                return@setOnClickListener
-            }
+            bindCurrentWifiOneTap()
+        }
 
-            val currentSsid = SsidHelper.resolveCurrentSsid(this)
-            if (currentSsid != null) {
-                binding.etTargetSsid.setText(currentSsid)
-                prefs.targetSsid = currentSsid
-                ProfileController.evaluateAll(this, reason = "抓取並設定目標 Wi-Fi", manualTrigger = true)
-                refreshStatusAndLogs()
-                Toast.makeText(this, "已帶入並儲存目前 Wi-Fi：$currentSsid", Toast.LENGTH_SHORT).show()
-            } else if (!SsidHelper.isWifiConnected(this)) {
-                Toast.makeText(this, "目前未連上任何 Wi-Fi", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, "暫無法讀取 SSID，請確認已授予定位權限且系統定位已開啟", Toast.LENGTH_LONG).show()
-            }
+        binding.btnClearFingerprint.setOnClickListener {
+            prefs.clearRouterFingerprint()
+            SsidHelper.clearAllCaches()
+            refreshFingerprintUi()
+            refreshStatusAndLogs()
+            prefs.appendLog("已清除路由器免定位指紋設定")
+            Toast.makeText(this, "已清除路由器指紋", Toast.LENGTH_SHORT).show()
         }
 
         binding.btnSaveSsid.setOnClickListener {
-            saveTargetSsidFromInput(silent = false)
+            saveManualTargetSsid()
+        }
+
+        binding.switchAllowTempLocationPeek.setOnCheckedChangeListener { _, isChecked ->
+            prefs.allowTempLocationPeek = isChecked
+            refreshFingerprintUi()
+            prefs.appendLog(
+                if (isChecked) "設定變更：允許在無 IPv6 且網段吻合時，自動借開定位 0.5 秒讀 SSID 即關"
+                else "設定變更：禁止自動借開系統定位（保證 100% 不觸碰系統定位開關）"
+            )
+            if (isChecked) {
+                ProfileController.evaluateAll(this, "啟用自動借開定位辨識", manualTrigger = false)
+            }
         }
 
         binding.switchVibrateOnDisconnect.setOnCheckedChangeListener { _, isChecked ->
@@ -346,13 +346,129 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun saveTargetSsidFromInput(silent: Boolean) {
+    private fun bindCurrentWifiOneTap() {
+        val wifiNet = NetworkFingerprintHelper.getActiveWifiNetwork(this)
+        if (wifiNet == null) {
+            Toast.makeText(this, "目前未連上任何 Wi-Fi，請先連線至目標 Wi-Fi", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val fp = NetworkFingerprintHelper.captureCurrentWifiFingerprint(this, wifiNet)
+        prefs.targetIpv6Gateway = fp?.ipv6Gateway.orEmpty()
+        prefs.targetIpv4Gateway = fp?.ipv4Gateway.orEmpty()
+        prefs.targetIpv4Subnet = fp?.ipv4Subnet.orEmpty()
+
+        val immediateSsid = SsidHelper.resolveCurrentSsid(this)
+        if (immediateSsid != null) {
+            prefs.targetSsid = immediateSsid
+            binding.etTargetSsid.setText(immediateSsid)
+            finalizeOneTapBind(fp?.ipv6Gateway, immediateSsid)
+            return
+        }
+
+        // 若系統定位目前是關閉的：
+        // 1. 若已有 IPv6 指紋且使用者關閉了「自動借開定位」，直接完成 100% 零開 GPS 綁定！
+        if (!fp?.ipv6Gateway.isNullOrBlank() && !prefs.allowTempLocationPeek) {
+            finalizeOneTapBind(fp?.ipv6Gateway, prefs.targetSsid.ifBlank { null })
+            return
+        }
+
+        // 2. 若具備 WRITE_SECURE_SETTINGS 與精確定位權限，自動借開 ~0.5 秒帶入 SSID 名稱後立即關回
+        if (LocationPeekHelper.canToggleLocation(this)) {
+            binding.btnFetchCurrentWifi.isEnabled = false
+            binding.btnFetchCurrentWifi.text = "正在瞬開定位讀取 SSID 並自動關閉..."
+            LocationPeekHelper.peekSsidAsyncIfNeeded(
+                context = this,
+                network = wifiNet,
+                forceEvenIfSwitchOff = true
+            ) { peekedSsid ->
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    binding.btnFetchCurrentWifi.isEnabled = true
+                    binding.btnFetchCurrentWifi.text = "一鍵抓取並綁定目前 Wi-Fi（含免定位指紋）"
+                    if (peekedSsid != null) {
+                        prefs.targetSsid = peekedSsid
+                        binding.etTargetSsid.setText(peekedSsid)
+                    }
+                    finalizeOneTapBind(fp?.ipv6Gateway, peekedSsid)
+                }
+            }
+            return
+        }
+
+        // 3. 若無 WRITE_SECURE_SETTINGS 權限
+        if (!fp?.ipv6Gateway.isNullOrBlank()) {
+            finalizeOneTapBind(fp?.ipv6Gateway, null)
+        } else {
+            Toast.makeText(
+                this,
+                "此路由器無 IPv6 指紋，請先授予安全設定權限或暫時開啟系統定位以讀取 SSID",
+                Toast.LENGTH_LONG
+            ).show()
+            refreshFingerprintUi()
+            refreshStatusAndLogs()
+        }
+    }
+
+    private fun finalizeOneTapBind(ipv6Gw: String?, ssid: String?) {
+        val msg = if (!ipv6Gw.isNullOrBlank()) {
+            "已綁定小黑龜 IPv6 唯一指紋${if (ssid != null) " ($ssid)" else ""}！日後 100% 零開 GPS"
+        } else if (ssid != null) {
+            "已綁定 SSID ($ssid) 與網段前置過濾 (${prefs.targetIpv4Subnet})"
+        } else {
+            "已儲存網段資訊，但未能取得 SSID（請手動輸入 SSID 名稱並點儲存）"
+        }
+        prefs.appendLog(msg)
+        ProfileController.evaluateAll(this, reason = "完成目標 Wi-Fi 綁定", manualTrigger = true)
+        refreshFingerprintUi()
+        refreshStatusAndLogs()
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    }
+
+    private fun saveManualTargetSsid() {
         val input = binding.etTargetSsid.text?.toString()?.trim().orEmpty()
+        val previous = prefs.targetSsid
         prefs.targetSsid = input
         binding.etTargetSsid.setText(prefs.targetSsid)
-        if (!silent) {
-            ProfileController.evaluateAll(this, reason = "儲存目標 SSID (${prefs.targetSsid})", manualTrigger = true)
-            Toast.makeText(this, "已儲存目標 Wi-Fi：${prefs.targetSsid.ifEmpty { "(未設定)" }}", Toast.LENGTH_SHORT).show()
+
+        if (prefs.targetSsid != previous && (prefs.targetIpv6Gateway.isNotBlank() || prefs.targetIpv4Gateway.isNotBlank())) {
+            prefs.clearRouterFingerprint()
+            prefs.appendLog("手動變更目標 SSID 為 '${prefs.targetSsid}'（已重設舊路由器指紋）")
+        }
+
+        ProfileController.evaluateAll(this, reason = "儲存手動 SSID (${prefs.targetSsid})", manualTrigger = true)
+        refreshFingerprintUi()
+        refreshStatusAndLogs()
+        Toast.makeText(
+            this,
+            "已儲存目標 SSID：${prefs.targetSsid.ifEmpty { "(未設定)" }}",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun refreshFingerprintUi() {
+        val ipv6 = prefs.targetIpv6Gateway
+        val ipv4Gw = prefs.targetIpv4Gateway
+        val ipv4Sub = prefs.targetIpv4Subnet
+
+        binding.tvFingerprintStatus.text = when {
+            ipv6.isNotBlank() ->
+                "🔒 免開 GPS 唯一指紋：已綁定 IPv6 閘道 ($ipv6)\n" +
+                    "-> 所有 Wi-Fi 皆 100% 零開 GPS 直接秒認！"
+            ipv4Gw.isNotBlank() || ipv4Sub.isNotBlank() ->
+                "🛡️ 此路由器無 IPv6 指紋 -> 已綁定網段前置過濾 (閘道 $ipv4Gw / 網段 $ipv4Sub)\n" +
+                    "-> 外部異網段 Wi-Fi 零開 GPS 直接排除！"
+            else ->
+                "ℹ️ 尚未綁定免定位路由器指紋（連上家裡 Wi-Fi 時點擊上方「一鍵抓取並綁定」即可自動建立）"
+        }
+
+        binding.tvTempPeekDesc.text = when {
+            ipv6.isNotBlank() ->
+                "目前已綁定 IPv6 唯一指紋，系統不會觸發借開定位（您也可關閉此開關確保絕對零開 GPS）"
+            prefs.allowTempLocationPeek ->
+                "目前啟用：僅在連上相同網段 (${ipv4Sub.ifBlank { "未綁定" }}) Wi-Fi 瞬間借開 ~0.5 秒確認一次 SSID，連線期間快取不重開"
+            else ->
+                "目前關閉：保證 100% 不自動觸碰系統定位開關（無 IPv6 時須手動開啟定位才能讀 SSID）"
         }
     }
 
@@ -433,21 +549,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshStatusAndLogs() {
-        val currentSsid = SsidHelper.resolveCurrentSsid(this)
-        val targetSsid = prefs.targetSsid
-        val wifiConnected = SsidHelper.isWifiConnected(this)
-        val locationOn = isSystemLocationEnabled()
+        val eval = TargetWifiMatcher.evaluate(this, allowTriggerAsyncPeek = false)
+        val labelName = eval.currentSsid ?: prefs.targetSsid.ifBlank { "目標路由器" }
 
-        val wifiDesc = when {
-            currentSsid != null && targetSsid.isNotBlank() && currentSsid == targetSsid ->
-                "$currentSsid ✅ (已連上目標 Wi-Fi)"
-            currentSsid != null ->
-                "$currentSsid (非目標 Wi-Fi，目標: ${targetSsid.ifBlank { "未設定" }})"
-            wifiConnected && !locationOn ->
-                "已連 Wi-Fi，但系統「定位」未開啟（無法讀取 SSID）"
-            wifiConnected ->
-                "已連 Wi-Fi，等待定位權限讀取 SSID"
-            else ->
+        val wifiDesc = when (eval.source) {
+            WifiMatchSource.MATCHED_IPV6_FINGERPRINT ->
+                "$labelName ✅ (命中 IPv6 唯一指紋，免開 GPS)"
+            WifiMatchSource.MATCHED_SSID ->
+                "${eval.currentSsid} ✅ (已連上目標 Wi-Fi)"
+            WifiMatchSource.REJECTED_IPV6_MISMATCH ->
+                "其他 Wi-Fi（非目標 IPv6 指紋，零開 GPS 已排除）"
+            WifiMatchSource.REJECTED_IPV4_PREFILTER ->
+                "其他 Wi-Fi（網段 ${eval.fingerprint?.ipv4Subnet ?: "不符"}，零開 GPS 已排除）"
+            WifiMatchSource.REJECTED_SSID_MISMATCH ->
+                "${eval.currentSsid}（非目標 Wi-Fi）"
+            WifiMatchSource.PENDING_HANDSHAKE_OR_PEEK ->
+                "已連 Wi-Fi，正在確認指紋/SSID..."
+            WifiMatchSource.UNIDENTIFIED_LOCATION_OFF ->
+                "已連同網段 Wi-Fi（定位關閉且已停用自動借開定位）"
+            WifiMatchSource.NOT_CONFIGURED ->
+                "已連 Wi-Fi（請點擊下方「一鍵抓取並綁定目前 Wi-Fi」）"
+            WifiMatchSource.DISCONNECTED ->
                 "未連線 Wi-Fi"
         }
         binding.tvCurrentWifi.text = "連線 Wi-Fi：$wifiDesc"
@@ -545,11 +667,6 @@ class MainActivity : AppCompatActivity() {
         val notifOk = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
         return phoneOk && notifOk
-    }
-
-    private fun isSystemLocationEnabled(): Boolean {
-        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        return lm.isLocationEnabled
     }
 
     private fun openAppDetailsSettings() {

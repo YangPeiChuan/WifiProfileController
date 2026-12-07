@@ -12,7 +12,6 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.wifiprofilecontroller.app.data.PrefsManager
-import com.wifiprofilecontroller.app.util.SsidHelper
 import com.wifiprofilecontroller.app.util.UiStateNotifier
 import java.time.LocalTime
 import kotlin.math.ceil
@@ -40,12 +39,18 @@ object ProfileController {
         val now = LocalTime.now()
         val nowMinutes = now.hour * 60 + now.minute
 
-        val currentSsid = SsidHelper.resolveCurrentSsid(appContext)
-        val targetSsid = prefs.targetSsid
-        val isConnectedToTarget = targetSsid.isNotBlank() &&
-            currentSsid != null &&
-            currentSsid == targetSsid
+        val wifiEval = TargetWifiMatcher.evaluate(
+            context = appContext,
+            allowTriggerAsyncPeek = true
+        )
 
+        // 若剛連上通過前置過濾的 Wi-Fi、正在等待 DHCP 完成或 0.5 秒瞬開定位回呼，暫不誤判為斷線
+        if (wifiEval.isPendingAsyncResolution && !manualTrigger) {
+            UiStateNotifier.notifyUpdated()
+            return
+        }
+
+        val isConnectedToTarget = wifiEval.isConnectedToTarget
         val wasConnected = prefs.wasConnectedToTargetWifi
         val justDisconnectedFromTarget = wasConnected && !isConnectedToTarget
         prefs.wasConnectedToTargetWifi = isConnectedToTarget
@@ -72,7 +77,7 @@ object ProfileController {
                     actions.add("日間時段切為響鈴(>=${prefs.minRingVolumePercent}%)")
                 }
             }
-        } else if (justDisconnectedFromTarget || (manualTrigger && targetSsid.isNotBlank())) {
+        } else if (justDisconnectedFromTarget || (manualTrigger && prefs.hasTargetConfigured())) {
             if (prefs.vibrateOnDisconnect) {
                 if (setRingerModeSafe(appContext, AudioManager.RINGER_MODE_VIBRATE, prefs)) {
                     actions.add("未連線目標 Wi-Fi -> 切為僅震動")
@@ -94,11 +99,6 @@ object ProfileController {
                 if (setLowPowerMode(appContext, enable = true, prefs = prefs)) {
                     prefs.batterySaverEnabledByApp = true
                     actions.add("凌晨未充電 -> 已開啟省電模式")
-                } else if (isBatterySaverActive(appContext)) {
-                    // 若已處於省電或寫入成功
-                    if (hasWriteSecureSettings(appContext) && !prefs.batterySaverEnabledByApp) {
-                        // 使用者原本手動開的則不搶旗標，僅維持現狀
-                    }
                 }
             } else if (manualTrigger) {
                 actions.add("充電中（暫不開啟凌晨省電）")
@@ -115,9 +115,28 @@ object ProfileController {
         }
 
         if (actions.isNotEmpty() || manualTrigger) {
-            val ssidLabel = currentSsid ?: if (SsidHelper.isWifiConnected(appContext)) "<無法讀取SSID>" else "未連Wi-Fi"
+            val matchDesc = when (wifiEval.source) {
+                WifiMatchSource.MATCHED_IPV6_FINGERPRINT ->
+                    "命中IPv6指紋(${wifiEval.currentSsid ?: prefs.targetSsid.ifBlank { "免GPS" }})"
+                WifiMatchSource.MATCHED_SSID ->
+                    "命中SSID(${wifiEval.currentSsid})"
+                WifiMatchSource.REJECTED_IPV4_PREFILTER ->
+                    "非目標網段(${wifiEval.fingerprint?.ipv4Gateway ?: "未知"}，零開GPS排除)"
+                WifiMatchSource.REJECTED_IPV6_MISMATCH ->
+                    "非目標IPv6指紋(零開GPS排除)"
+                WifiMatchSource.REJECTED_SSID_MISMATCH ->
+                    "非目標Wi-Fi(${wifiEval.currentSsid})"
+                WifiMatchSource.DISCONNECTED ->
+                    "未連Wi-Fi"
+                WifiMatchSource.UNIDENTIFIED_LOCATION_OFF ->
+                    "定位關閉且未啟用借開定位"
+                WifiMatchSource.PENDING_HANDSHAKE_OR_PEEK ->
+                    "正在辨識Wi-Fi..."
+                WifiMatchSource.NOT_CONFIGURED ->
+                    "尚未設定目標Wi-Fi"
+            }
             val summary = if (actions.isEmpty()) "狀態已符合規則，無須切換" else actions.joinToString("；")
-            prefs.appendLog("[$reason | Wi-Fi: $ssidLabel] $summary")
+            prefs.appendLog("[$reason | $matchDesc] $summary")
         } else {
             UiStateNotifier.notifyUpdated()
         }
@@ -132,7 +151,6 @@ object ProfileController {
         prefs.tempUnmutedForVip = false
         prefs.vipUnmuteTimestampMs = 0L
 
-        // 還原勿擾過濾狀態（若先前有調整）
         val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val prevFilter = prefs.vipPreviousInterruptionFilter
         if (nm.isNotificationPolicyAccessGranted &&
@@ -145,10 +163,8 @@ object ProfileController {
             }
         }
 
-        val currentSsid = SsidHelper.resolveCurrentSsid(appContext)
-        val isConnectedToTarget = prefs.targetSsid.isNotBlank() && currentSsid == prefs.targetSsid
-
-        if (isConnectedToTarget) {
+        val wifiEval = TargetWifiMatcher.evaluate(appContext, allowTriggerAsyncPeek = false)
+        if (wifiEval.isConnectedToTarget) {
             prefs.appendLog("VIP 通話結束 -> 依目前時段與目標 Wi-Fi 重新評估模式")
             evaluateAll(appContext, reason = "VIP通話結束恢復", manualTrigger = false)
         } else {

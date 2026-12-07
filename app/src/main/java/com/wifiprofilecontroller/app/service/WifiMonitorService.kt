@@ -13,6 +13,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -27,6 +28,7 @@ import com.wifiprofilecontroller.app.R
 import com.wifiprofilecontroller.app.core.ProfileController
 import com.wifiprofilecontroller.app.core.VipCallStateMonitor
 import com.wifiprofilecontroller.app.data.PrefsManager
+import com.wifiprofilecontroller.app.util.NetworkFingerprintHelper
 import com.wifiprofilecontroller.app.util.SsidHelper
 import com.wifiprofilecontroller.app.util.UiStateNotifier
 import java.util.concurrent.ConcurrentHashMap
@@ -37,7 +39,7 @@ class WifiMonitorService : Service() {
     private var powerReceiverRegistered = false
     private val wifiNetworks = ConcurrentHashMap<Network, String>()
     @Volatile
-    private var lastObservedSsid: String? = "__UNINITIALIZED__"
+    private var lastObservedSignature: String = "__UNINITIALIZED__"
 
     private val wifiCallback = object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
 
@@ -49,13 +51,25 @@ class WifiMonitorService : Service() {
             if (ssid == null) {
                 ssid = fallbackWifiManagerSsid()
             }
-            wifiNetworks[network] = ssid ?: ""
-            handleWifiSsidSnapshot(reason = "Wi-Fi 連線狀態更新")
+            if (ssid != null) {
+                SsidHelper.updateLiveSsid(network.networkHandle, ssid)
+            }
+            wifiNetworks[network] = ssid ?: SsidHelper.getCachedSsidForNetwork(network.networkHandle).orEmpty()
+            handleWifiSnapshot(network = network, reason = "Wi-Fi 連線狀態更新")
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            // IPv6 RA (fe80:: 閘道指紋) 與 DHCPv4 閘道/網段會透過此回呼送達（全程不需開啟系統定位）
+            if (!wifiNetworks.containsKey(network)) {
+                wifiNetworks[network] = SsidHelper.getCachedSsidForNetwork(network.networkHandle).orEmpty()
+            }
+            handleWifiSnapshot(network = network, reason = "Wi-Fi 路由指紋就緒")
         }
 
         override fun onLost(network: Network) {
             wifiNetworks.remove(network)
-            handleWifiSsidSnapshot(reason = "Wi-Fi 連線中斷")
+            SsidHelper.clearNetworkCache(network.networkHandle)
+            handleWifiSnapshot(network = null, reason = "Wi-Fi 連線中斷")
         }
     }
 
@@ -111,13 +125,35 @@ class WifiMonitorService : Service() {
         super.onDestroy()
     }
 
-    private fun handleWifiSsidSnapshot(reason: String) {
-        val currentSsid = wifiNetworks.values.firstOrNull { it.isNotEmpty() }
-        SsidHelper.updateLiveSsid(currentSsid)
+    private fun handleWifiSnapshot(network: Network?, reason: String) {
+        val activeEntry = wifiNetworks.entries.firstOrNull()
+        val activeNet = network ?: activeEntry?.key
+        val currentSsid = if (activeNet != null) {
+            wifiNetworks[activeNet]?.ifEmpty { null }
+                ?: SsidHelper.getCachedSsidForNetwork(activeNet.networkHandle)
+        } else {
+            null
+        }
+        if (activeNet == null) {
+            SsidHelper.updateLiveSsid(null, null)
+        }
 
-        // 僅在 SSID / 連線狀態實際改變時才評估，避免 Wi-Fi 訊號強弱(RSSI)波動重複喚醒設定寫入
-        if (currentSsid != lastObservedSsid) {
-            lastObservedSsid = currentSsid
+        val fp = if (activeNet != null) {
+            NetworkFingerprintHelper.captureCurrentWifiFingerprint(applicationContext, activeNet)
+        } else {
+            null
+        }
+
+        // 以「連線Handle + SSID + IPv6指紋 + IPv4閘道/網段」組合簽章去重：
+        // 避免 RSSI 訊號強弱波動重複觸發，同時確保 IPv6 閘道 (fe80::) 抵達瞬間能立即觸發免開 GPS 比對
+        val signature = if (activeNet == null) {
+            "DISCONNECTED"
+        } else {
+            "${activeNet.networkHandle}|${currentSsid.orEmpty()}|${fp?.ipv6Gateway.orEmpty()}|${fp?.ipv4Gateway.orEmpty()}|${fp?.ipv4Subnet.orEmpty()}"
+        }
+
+        if (signature != lastObservedSignature) {
+            lastObservedSignature = signature
             ProfileController.evaluateAll(
                 context = applicationContext,
                 reason = reason,

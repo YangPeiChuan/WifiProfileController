@@ -175,7 +175,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="3. 永遠允許定位（背景讀取SSID）"
+                        android:text="3. 永遠允許定位（背景服務門檻）"
                         android:textAppearance="?attr/textAppearanceBodyMedium" />
 
                     <com.google.android.material.button.MaterialButton
@@ -279,7 +279,7 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- 3. 指定 Wi-Fi 設定卡片 -->
+        <!-- 3. 指定 Wi-Fi 與免開 GPS 指紋設定卡片 -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -297,9 +297,16 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="8dp"
-                    android:text="1. 指定目標 Wi-Fi 監聽"
+                    android:text="1. 指定目標 Wi-Fi 監聽（支援免開 GPS）"
                     android:textAppearance="?attr/textAppearanceTitleMedium"
                     android:textStyle="bold" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnFetchCurrentWifi"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="8dp"
+                    android:text="一鍵抓取並綁定目前 Wi-Fi（含免定位指紋）" />
 
                 <com.google.android.material.textfield.TextInputLayout
                     android:layout_width="match_parent"
@@ -321,26 +328,52 @@
                     android:orientation="horizontal">
 
                     <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnFetchCurrentWifi"
+                        android:id="@+id/btnClearFingerprint"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="6dp"
                         android:layout_weight="1"
-                        android:text="抓取目前連線 Wi-Fi" />
+                        android:text="清除路由器指紋" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnSaveSsid"
+                        style="@style/Widget.Material3.Button.TonalButton"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="儲存 SSID" />
+                        android:text="儲存手動 SSID" />
                 </LinearLayout>
+
+                <TextView
+                    android:id="@+id/tvFingerprintStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:background="#14888888"
+                    android:padding="10dp"
+                    android:text="路由器指紋狀態：檢查中..."
+                    android:textAppearance="?attr/textAppearanceBodySmall" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switchAllowTempLocationPeek"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="無 IPv6 且網段吻合時，自動借開定位 0.5 秒讀 SSID 即關" />
+
+                <TextView
+                    android:id="@+id/tvTempPeekDesc"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:alpha="0.75"
+                    android:text="說明：若已綁定 IPv6 指紋，系統將 100% 零開 GPS，不會觸發借開定位"
+                    android:textAppearance="?attr/textAppearanceBodySmall" />
 
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/switchVibrateOnDisconnect"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
+                    android:layout_marginTop="8dp"
                     android:text="斷開目標 Wi-Fi 時自動切換為僅震動" />
 
                 <TextView

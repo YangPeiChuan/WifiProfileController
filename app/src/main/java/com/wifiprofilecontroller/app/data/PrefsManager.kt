@@ -20,6 +20,41 @@ class PrefsManager(context: Context) {
             prefs.edit().putString(KEY_TARGET_SSID, normalized).apply()
         }
 
+    /** 目標路由器 IPv6 Link-Local 唯一指紋 (例如 fe80::xxxx:xxff:fexx:xxxx)，存在時可 100% 零開 GPS 辨識 */
+    var targetIpv6Gateway: String
+        get() = prefs.getString(KEY_TARGET_IPV6_GATEWAY, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_TARGET_IPV6_GATEWAY, value.trim().lowercase()).apply()
+
+    /** 目標路由器 IPv4 預設閘道 (例如 192.168.1.1)，用於無 IPv6 時的免開 GPS 前置過濾 */
+    var targetIpv4Gateway: String
+        get() = prefs.getString(KEY_TARGET_IPV4_GATEWAY, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_TARGET_IPV4_GATEWAY, value.trim()).apply()
+
+    /** 目標路由器 IPv4 網段 (例如 192.168.1.0/24)，用於無 IPv6 時的免開 GPS 前置過濾 */
+    var targetIpv4Subnet: String
+        get() = prefs.getString(KEY_TARGET_IPV4_SUBNET, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_TARGET_IPV4_SUBNET, value.trim()).apply()
+
+    /**
+     * 當目標路由器無 IPv6 指紋、系統定位關閉且目前 Wi-Fi 通過 IPv4 閘道/網段過濾時，
+     * 是否允許自動借開系統定位約 0.5 秒讀取 SSID 後立即自動關回。
+     */
+    var allowTempLocationPeek: Boolean
+        get() = prefs.getBoolean(KEY_ALLOW_TEMP_LOCATION_PEEK, true)
+        set(value) = prefs.edit().putBoolean(KEY_ALLOW_TEMP_LOCATION_PEEK, value).apply()
+
+    fun clearRouterFingerprint() {
+        prefs.edit()
+            .remove(KEY_TARGET_IPV6_GATEWAY)
+            .remove(KEY_TARGET_IPV4_GATEWAY)
+            .remove(KEY_TARGET_IPV4_SUBNET)
+            .apply()
+    }
+
+    fun hasTargetConfigured(): Boolean {
+        return targetSsid.isNotBlank() || targetIpv6Gateway.isNotBlank()
+    }
+
     /**
      * false = 斷開目標 Wi-Fi 時維持目前鈴聲模式
      * true  = 斷開目標 Wi-Fi 時自動切換為僅震動
@@ -101,7 +136,7 @@ class PrefsManager(context: Context) {
     fun appendLog(message: String) {
         val ts = LocalDateTime.now().format(LOG_TIME_FORMATTER)
         val newEntry = "[$ts] $message"
-        val existing = getLogs().lines().filter { it.isNotBlank() }
+        val existing = getLogs().lines().filter { it.isNotBlank() && it != "尚無觸發紀錄" && it != "紀錄已清除" }
         val updated = (listOf(newEntry) + existing).take(MAX_LOG_LINES).joinToString("\n")
         prefs.edit().putString(KEY_EVENT_LOGS, updated).apply()
         UiStateNotifier.notifyUpdated()
@@ -119,6 +154,11 @@ class PrefsManager(context: Context) {
     companion object {
         private const val PREFS_NAME = "wifi_profile_controller_prefs"
         private const val KEY_TARGET_SSID = "target_ssid"
+        private const val KEY_TARGET_IPV6_GATEWAY = "target_ipv6_gateway"
+        private const val KEY_TARGET_IPV4_GATEWAY = "target_ipv4_gateway"
+        private const val KEY_TARGET_IPV4_SUBNET = "target_ipv4_subnet"
+        private const val KEY_ALLOW_TEMP_LOCATION_PEEK = "allow_temp_location_peek"
+
         private const val KEY_VIBRATE_ON_DISCONNECT = "vibrate_on_disconnect"
         private const val KEY_MIN_RING_VOLUME_PERCENT = "min_ring_volume_percent"
         private const val KEY_DAY_START_MINUTES = "day_start_minutes"
